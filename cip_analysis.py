@@ -114,6 +114,11 @@ HOLDING_PERIOD = Duration(months=3)  # How long you hold the position before sel
                                      # back. Can differ from BOND_DURATION (though holding longer
                                      # than maturity implies rolling, which is not modelled here).
 
+# Earliest calendar month included in analysis (common window across currencies). Currencies
+# whose aligned CHF + foreign + FX history does not reach back to this month are dropped so
+# cross-country charts compare the same period. Override with CLI `--start-year`.
+START_YEAR = 2003
+
 MODIFIED_DURATION_OVERRIDE = None    # Set to a float (e.g. 8.5) to override the automatic
                                      # effective duration computed by Duration.modified_duration().
                                      # None = use the built-in bill/coupon-bond rules.
@@ -340,6 +345,100 @@ def load_all_data(mat_label: str) -> tuple:
         data[ccy] = {"rate": rate, "fx": fx}
 
     return chf_yield, data
+
+
+def january_period(year: int) -> pd.Period:
+    """First month of `year` on a monthly PeriodIndex."""
+    return pd.Period(f"{year}-01", freq="M")
+
+
+def trim_series_from(s: pd.Series, start: pd.Period) -> pd.Series:
+    """Keep rows with index >= start (monthly PeriodIndex)."""
+    return s[s.index >= start]
+
+
+def alignment_covers_start(
+    chf_leg: pd.Series,
+    ccy_data: dict,
+    *,
+    equities: bool,
+    start_period: pd.Period,
+) -> bool:
+    """
+    True iff the inner join of CHF leg, foreign leg, and FX has a first month on or before
+    start_period (January of the sample start year), so the series can be trimmed to a common
+    window from that year without shortening only some currencies.
+    """
+    if equities:
+        base = pd.DataFrame({
+            "chf": chf_leg,
+            "for": ccy_data["equity"],
+            "fx":  ccy_data["fx"],
+        }).dropna()
+    else:
+        base = pd.DataFrame({
+            "chf": chf_leg,
+            "for": ccy_data["rate"],
+            "fx":  ccy_data["fx"],
+        }).dropna()
+    if base.empty:
+        return False
+    return base.index.min() <= start_period
+
+
+def filter_currencies_by_start_year(
+    chf_leg: pd.Series,
+    raw_data: dict,
+    *,
+    start_year: int,
+    equities: bool,
+) -> tuple[pd.Series, dict]:
+    """
+    Drop currencies that do not have aligned data back to January of start_year.
+    Returns trimmed CHF leg and a new raw_data dict (same structure) with only kept keys.
+    """
+    start_p = january_period(start_year)
+    kept: dict = {}
+    for ccy, ccy_data in raw_data.items():
+        if alignment_covers_start(chf_leg, ccy_data, equities=equities, start_period=start_p):
+            kept[ccy] = ccy_data
+        else:
+            first = None
+            try:
+                if equities:
+                    b = pd.DataFrame({
+                        "chf": chf_leg,
+                        "for": ccy_data["equity"],
+                        "fx":  ccy_data["fx"],
+                    }).dropna()
+                else:
+                    b = pd.DataFrame({
+                        "chf": chf_leg,
+                        "for": ccy_data["rate"],
+                        "fx":  ccy_data["fx"],
+                    }).dropna()
+                if not b.empty:
+                    first = b.index.min()
+            except Exception:
+                pass
+            msg = f"aligned data starts {first}, after {start_year}-01" if first is not None else "no overlap"
+            print(f"  Dropped CHF/{ccy}: {msg} (need history through {start_year}-01)")
+
+    chf_trim = trim_series_from(chf_leg, start_p)
+    out = {}
+    for ccy, ccy_data in kept.items():
+        if equities:
+            out[ccy] = {
+                **ccy_data,
+                "equity": trim_series_from(ccy_data["equity"], start_p),
+                "fx":     trim_series_from(ccy_data["fx"], start_p),
+            }
+        else:
+            out[ccy] = {
+                "rate": trim_series_from(ccy_data["rate"], start_p),
+                "fx":   trim_series_from(ccy_data["fx"], start_p),
+            }
+    return chf_trim, out
 
 
 def load_fx_only() -> dict:
@@ -986,6 +1085,17 @@ if __name__ == "__main__":
         action="store_true",
         help="Use OECD bond yields (default when INVESTMENT_MODE is bonds and no flag is passed).",
     )
+    ap.add_argument(
+        "--start-year",
+        type=int,
+        default=START_YEAR,
+        metavar="Y",
+        help=(
+            "First calendar year in the sample (January). Currencies without aligned CHF + "
+            "foreign + FX data through that month are excluded so comparisons use the same "
+            f"period. Default: {START_YEAR}."
+        ),
+    )
     args = ap.parse_args()
 
     if args.equities:
@@ -997,7 +1107,8 @@ if __name__ == "__main__":
 
     print(f"\nSettings:")
     print(f"  Investment mode: {mode}")
-    print(f"  Holding period:  {HOLDING_PERIOD}\n")
+    print(f"  Holding period:  {HOLDING_PERIOD}")
+    print(f"  Sample from:     January {args.start_year} onward (aligned across currencies)\n")
 
     all_results = {}
     chf_benchmark = None
@@ -1027,6 +1138,11 @@ if __name__ == "__main__":
             except Exception as e:
                 print(f"  Skipped {ccy}: {e}")
 
+        print(f"Applying start year {args.start_year} (drop currencies without history to Jan {args.start_year})...")
+        chf_eq, raw_data = filter_currencies_by_start_year(
+            chf_eq, raw_data, start_year=args.start_year, equities=True
+        )
+
         for ccy, ccy_data in raw_data.items():
             print(f"Computing equity returns for CHF/{ccy}...")
             try:
@@ -1042,7 +1158,7 @@ if __name__ == "__main__":
                 print(f"  Skipped {ccy}: {e}")
 
         title_suffix = (
-            f"Equities (Yahoo)  |  Holding: {HOLDING_PERIOD}  |  ECB FX"
+            f"Equities (Yahoo)  |  Holding: {HOLDING_PERIOD}  |  ECB FX  |  from {args.start_year}"
         )
 
     else:
@@ -1051,6 +1167,10 @@ if __name__ == "__main__":
         print(f"  Duration formula: exact par-bond (computed per period from entry yield)\n")
 
         chf_yield, raw_data = load_all_data(mat_label)
+        print(f"Applying start year {args.start_year} (drop currencies without history to Jan {args.start_year})...")
+        chf_yield, raw_data = filter_currencies_by_start_year(
+            chf_yield, raw_data, start_year=args.start_year, equities=False
+        )
         chf_benchmark = chf_yield
 
         for ccy, ccy_data in raw_data.items():
@@ -1071,7 +1191,7 @@ if __name__ == "__main__":
         title_suffix = (
             f"Bond duration: {BOND_DURATION}  |  "
             f"Holding: {HOLDING_PERIOD}  |  "
-            f"Duration: exact par-bond formula"
+            f"Duration: exact par-bond formula  |  from {args.start_year}"
         )
 
     print_summary(all_results, investment_mode=mode)
@@ -1105,6 +1225,10 @@ if __name__ == "__main__":
             else:
                 chf_sweep = chf_benchmark
                 sweep_raw = raw_data
+
+            chf_sweep, sweep_raw = filter_currencies_by_start_year(
+                chf_sweep, sweep_raw, start_year=args.start_year, equities=False
+            )
 
             if "USD" not in sweep_raw:
                 print(f"  USD not available for {mat}, skipping.")
