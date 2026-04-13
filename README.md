@@ -39,6 +39,7 @@ No API key required.
 |---|---|
 | Interest rates (3M, 10Y) | [OECD SDMX API](https://sdmx.oecd.org/public/rest/) |
 | FX rates | [ECB SDMX API](https://data-api.ecb.europa.eu/) |
+| Equity indices (optional) | [Yahoo Finance](https://finance.yahoo.com/) via `yfinance` — see `EQUITY_INDEX_TICKERS` in `cip_analysis.py` (e.g. S&P 500 `^GSPC`, Swiss `^SSMI`). Indices are **price levels** (dividends not reinvested), unlike a total-return benchmark. |
 
 FX rates are all constructed as **CHF per 1 unit of foreign currency** via:
 
@@ -60,10 +61,21 @@ EUR yield uses German Bunds as the risk-free benchmark.
 
 ## Setup
 
+Use the **`interest_rates`** conda environment (recommended on this machine):
+
 ```bash
-pip install pandas requests matplotlib python-dotenv
+conda activate interest_rates
+pip install -r requirements.txt
 python cip_analysis.py
 ```
+
+**Equity mode** (broad local stock index per country, 3‑month holding vs Swiss benchmark index; Yahoo Finance via `yfinance`):
+
+```bash
+python cip_analysis.py --equities
+```
+
+Bond mode (default): `python cip_analysis.py` or `python cip_analysis.py --bonds`. You can also set `INVESTMENT_MODE = "equities"` at the top of `cip_analysis.py` and run without flags.
 
 ---
 
@@ -121,6 +133,7 @@ All returns are converted to annualised % for display.
 
 ## Limitations
 
+- **Equity mode** — uses headline national indices as a rough “S&P 500–style” proxy; not total return; Yahoo symbols can change (see code comments for SEK/NOK).
 - **No transaction costs** — bid/ask spreads, hedging costs, and taxes are not modelled.
 - **No rolling** — holding longer than bond maturity is not supported.
 - **Coupon bonds** — effective duration uses a rough `maturity × 0.85` approximation. Override with `MODIFIED_DURATION_OVERRIDE` for precision.

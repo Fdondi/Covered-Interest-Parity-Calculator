@@ -5,10 +5,10 @@ Interest Rate Parity — Bond Duration & Holding Period Analysis
 Generalization of the CIP round-trip trade to arbitrary bond durations.
 
 For each rolling window of HOLDING_MONTHS, computes:
-  - Return from holding a CHF bond of BOND_DURATION_YEARS
-  - Return from: convert CHF→FX, hold foreign bond of same duration,
-                 convert back to CHF after HOLDING_MONTHS
-  - The difference (positive = foreign round-trip beat CHF)
+  - **Bond mode (default):** CHF bond vs convert CHF→FX, hold foreign bond, convert back.
+  - **Equity mode (`--equities`):** Swiss broad index vs convert, hold foreign broad index,
+    convert back (same FX math; legs are Yahoo index levels, not yields).
+  - The difference (positive = foreign round-trip beat staying in CHF).
 
 Bond return model (mark-to-market over holding period):
   If you buy a bond with yield y and modified duration D, then sell it
@@ -29,13 +29,13 @@ Requirements:
 """
 
 import os
+import argparse
 from dataclasses import dataclass
 import requests
 import pandas as pd
 import numpy as np
 import matplotlib.pyplot as plt
 import matplotlib.ticker as mticker
-from matplotlib.gridspec import GridSpec
 import warnings
 warnings.filterwarnings("ignore")
 
@@ -117,6 +117,29 @@ HOLDING_PERIOD = Duration(months=3)  # How long you hold the position before sel
 MODIFIED_DURATION_OVERRIDE = None    # Set to a float (e.g. 8.5) to override the automatic
                                      # effective duration computed by Duration.modified_duration().
                                      # None = use the built-in bill/coupon-bond rules.
+
+# Investment leg for the CHF benchmark vs foreign round-trip:
+#   "bonds"   — OECD government yields + duration model (default).
+#   "equities" — broad local-currency equity index per country (S&P 500–style proxy), monthly
+#                levels from Yahoo Finance via yfinance (see EQUITY_INDEX_TICKERS).
+# Override with CLI:  python cip_analysis.py --equities
+INVESTMENT_MODE = "bonds"  # "bonds" | "equities"
+
+# Yahoo Finance symbols: local-currency headline broad indices (price levels; dividends not
+# reinvested — see README). CHF leg uses the Swiss benchmark; each foreign leg matches the currency.
+EQUITY_INDEX_TICKERS = {
+    "CHF": "^SSMI",       # Swiss Market Index
+    "USD": "^GSPC",       # S&P 500
+    "EUR": "^STOXX50E",   # EURO STOXX 50 (euro-area large-cap proxy)
+    "GBP": "^FTSE",       # FTSE 100
+    "JPY": "^N225",       # Nikkei 225
+    "CAD": "^GSPTSE",     # S&P/TSX Composite
+    "AUD": "^AXJO",       # S&P/ASX 200
+    "NZD": "^NZ50",       # S&P/NZX 50
+    "SEK": "^OMX",        # OMX Stockholm 30 (Yahoo; ^OMXS30 is broken on yfinance)
+    "NOK": "OSEBX.OL",    # Oslo Børs Benchmark (Oslo listing)
+    "DKK": "^OMXC25",     # OMX Copenhagen 25
+}
 
 # ── Currencies covered ────────────────────────────────────────────────────────
 # Yields are fetched exclusively from OECD (see OECD_COUNTRY / OECD_MEASURES).
@@ -319,6 +342,76 @@ def load_all_data(mat_label: str) -> tuple:
     return chf_yield, data
 
 
+def load_fx_only() -> dict:
+    """
+    Build CHF-per-foreign FX series for each currency (same construction as load_all_data)
+    without fetching OECD yields. Used for equity mode where returns come from indices.
+    Returns {ccy: {"fx": Series}} with fx = CHF per 1 unit of foreign currency.
+    """
+    print("Fetching ECB FX (no yields)...")
+    eurchf = fetch_ecb("CHF")
+    data = {}
+    fx_cache: dict = {}
+
+    for ccy in CURRENCIES:
+        eur_foreign = fx_cache.get(ccy)
+        if eur_foreign is None:
+            if ccy == "EUR":
+                eur_foreign = eurchf
+            else:
+                eur_foreign = fetch_ecb(ccy)
+                fx_cache[ccy] = eur_foreign
+
+        if ccy == "EUR":
+            fx = eurchf.rename("chf_per_foreign")
+        else:
+            fx = (eurchf / eur_foreign).rename("chf_per_foreign")
+
+        data[ccy] = {"fx": fx}
+
+    return data
+
+
+def fetch_equity_monthly_yahoo(ticker: str, start: str = "2000-01-01") -> pd.Series:
+    """
+    Monthly index levels from Yahoo Finance (yfinance). Cached under CACHE_DIR.
+    Uses Adjusted Close when present (splits), else Close. Index is month-end Period[M].
+    """
+    try:
+        import yfinance as yf
+    except ImportError as e:
+        raise RuntimeError(
+            "equities mode requires yfinance. In your conda env:  pip install yfinance"
+        ) from e
+
+    safe = ticker.replace("^", "caret_").replace("/", "_").replace(".", "_")
+    cache_path = os.path.join(CACHE_DIR, f"EQUITY_YAHOO_{safe}.csv")
+
+    if os.path.exists(cache_path):
+        print(f"  [cache] equity {ticker}")
+        s = pd.read_csv(cache_path, index_col=0, parse_dates=True).iloc[:, 0]
+        s.index = pd.PeriodIndex(s.index, freq="M")
+        s.name = ticker
+        return s.astype(float)
+
+    hist = yf.Ticker(ticker).history(start=start, interval="1mo", auto_adjust=False)
+    if hist is None or len(hist) < 24:
+        raise RuntimeError(f"Yahoo Finance returned insufficient history for {ticker}")
+
+    col = "Adj Close" if "Adj Close" in hist.columns else "Close"
+    s = hist[col].copy()
+    dtindex = pd.DatetimeIndex(pd.to_datetime(s.index))
+    if dtindex.tz is not None:
+        dtindex = dtindex.tz_convert(None)
+    s.index = pd.PeriodIndex(dtindex.to_period("M"))
+    s = s[~s.index.duplicated(keep="last")]
+    s = pd.to_numeric(s, errors="coerce").dropna()
+    s.name = ticker
+    s.to_csv(cache_path, header=True)
+    print(f"  [yfinance] {ticker}  ({len(s)} months) → {cache_path}")
+    return s
+
+
 # ── Per-period return computation ─────────────────────────────────────────────
 
 def bond_period_return(
@@ -491,6 +584,92 @@ def compute_per_period_returns(
     return result
 
 
+def compute_per_period_equity_returns(
+    chf_equity: pd.Series,
+    ccy_data: dict,
+    holding_period: Duration = Duration(months=3),
+    ccy: str = "",
+) -> pd.DataFrame:
+    """
+    Same two strategies as bond mode, but legs are local-currency broad equity indices:
+      A) Hold Swiss index from t to t+h
+      B) FX convert CHF→foreign at t, hold foreign index in local currency to t+h, convert back
+
+    chf_equity / ccy_data['equity'] are monthly index levels (aligned dates).
+    """
+    for_eq = ccy_data["equity"]
+    fx = ccy_data["fx"]
+
+    base = pd.DataFrame({
+        "chf_eq": chf_equity,
+        "for_eq": for_eq,
+        "fx":     fx,
+    }).dropna(subset=["chf_eq", "for_eq", "fx"])
+
+    h = holding_period.months
+    periods = base.index.tolist()
+    rows = []
+
+    for i in range(len(periods) - h):
+        t0 = periods[i]
+        t1 = periods[i + h]
+        if t1 not in base.index:
+            continue
+
+        p_chf0 = base.loc[t0, "chf_eq"]
+        p_chf1 = base.loc[t1, "chf_eq"]
+        p_for0 = base.loc[t0, "for_eq"]
+        p_for1 = base.loc[t1, "for_eq"]
+        fx0 = base.loc[t0, "fx"]
+        fx1 = base.loc[t1, "fx"]
+
+        if any(pd.isna([p_chf0, p_chf1, p_for0, p_for1, fx0, fx1])):
+            continue
+        if p_chf0 <= 0 or p_for0 <= 0 or fx0 <= 0 or fx1 <= 0:
+            continue
+
+        ret_chf = p_chf1 / p_chf0 - 1
+        ret_for = p_for1 / p_for0 - 1
+        fx_change = fx1 / fx0 - 1
+        ret_roundtrip = (1 + ret_for) * (1 + fx_change) - 1
+
+        ann = 12 / h
+        ret_chf_ann = ret_chf * ann
+        ret_for_ann = ret_for * ann
+        carry_diff_ann = (ret_for_ann - ret_chf_ann) * 100
+
+        rows.append({
+            "date": t0.to_timestamp(),
+            "date_t1": t1.to_timestamp(),
+            "chf_yield_t0": np.nan,
+            "for_yield_t0": np.nan,
+            "carry_diff_ann": carry_diff_ann,
+            "fx_t0": fx0,
+            "fx_t1": fx1,
+            "fx_change": fx_change,
+            "fx_change_ann": fx_change * ann * 100,
+            "chf_carry": ret_chf,
+            "chf_price_chg": 0.0,
+            "ret_chf": ret_chf,
+            "for_carry": ret_for,
+            "for_price_chg": 0.0,
+            "ret_for": ret_for,
+            "ret_roundtrip": ret_roundtrip,
+            "chf_ann": ret_chf * ann * 100,
+            "roundtrip_ann": ret_roundtrip * ann * 100,
+            "diff_ann": (ret_roundtrip - ret_chf) * ann * 100,
+        })
+
+    result = pd.DataFrame(rows).set_index("date")
+
+    if ccy:
+        audit_path = os.path.join(CACHE_DIR, f"audit_{ccy}_equities.csv")
+        result.to_csv(audit_path)
+        print(f"  [audit] saved {audit_path}  ({len(result)} rows × {len(result.columns)} cols)")
+
+    return result
+
+
 # ── Plotting ───────────────────────────────────────────────────────────────────
 
 CURRENCY_COLORS = {
@@ -506,15 +685,22 @@ CURRENCY_COLORS = {
     "DKK": "#BCAAA4",
 }
 
-def plot_all(all_results: dict, raw_data: dict, chf_yield: pd.Series, title_suffix: str = ""):
+def plot_all(
+    all_results: dict,
+    raw_data: dict,
+    chf_yield: pd.Series,
+    title_suffix: str = "",
+    investment_mode: str = "bonds",
+):
     """
     Two figures:
       1. Grid of scatter plots: one per currency.
-         x-axis = rate differential (foreign − CHF, annualised %)
-         y-axis = FX change (annualised %) for that period
-         The CIP theory line: FX change should ≈ −rate differential
+         Bonds: x = rate differential (foreign − CHF, ann. %), y = FX change (ann. %).
+                 Dashed line = CIP (FX offsets the yield gap).
+         Equities: x = local equity return gap (foreign − CHF, ann. %), y = FX change (ann. %).
+                   No CIP diagonal — equities are not the CIP carry trade.
 
-      2. Grid of time-series: diff (round-trip − CHF) per period, in annualised %.
+      2. Grid of time-series: diff (round-trip − CHF benchmark) per period, in annualised %.
          Positive = round-trip won, negative = CHF stay won.
     """
     ccys = list(all_results.keys())
@@ -525,13 +711,18 @@ def plot_all(all_results: dict, raw_data: dict, chf_yield: pd.Series, title_suff
     plt.style.use("dark_background")
     fig_style = dict(facecolor="#0d1117", edgecolor="none")
 
+    eq_mode = investment_mode == "equities"
+    scatter_sub = (
+        f"Local equity return gap vs FX change — {title_suffix}\n"
+        "No CIP line: benchmark is broad equity indices (not rate carry)."
+        if eq_mode else
+        f"Rate differential vs FX change — {title_suffix}\n"
+        "CIP theory: dots should lie on the dashed diagonal (FX exactly offsets yield advantage)"
+    )
+
     # ── Figure 1: Scatter (rate diff vs FX change) ────────────────────────────
     fig1, axes1 = plt.subplots(nrows, ncols, figsize=(14, nrows * 3.5), **fig_style)
-    fig1.suptitle(
-        f"Rate Differential vs FX Change — {title_suffix}\n"
-        "CIP theory: dots should lie on the dashed diagonal (FX exactly offsets yield advantage)",
-        fontsize=13, color="#e6edf3", y=1.01, fontweight="bold"
-    )
+    fig1.suptitle(scatter_sub, fontsize=13, color="#e6edf3", y=1.01, fontweight="bold")
     axes1 = axes1.flatten()
 
     for i, ccy in enumerate(ccys):
@@ -542,20 +733,26 @@ def plot_all(all_results: dict, raw_data: dict, chf_yield: pd.Series, title_suff
             spine.set_edgecolor("#30363d")
 
         beat = df["diff_ann"] > 0
+        lbl_stay = "CHF bench won" if eq_mode else "CHF stay won"
         ax.scatter(df.loc[~beat, "carry_diff_ann"], df.loc[~beat, "fx_change_ann"],
-                   c="#F87171", alpha=0.5, s=12, label="CHF stay won")
+                   c="#F87171", alpha=0.5, s=12, label=lbl_stay)
         ax.scatter(df.loc[ beat, "carry_diff_ann"], df.loc[ beat, "fx_change_ann"],
                    c="#34D399", alpha=0.5, s=12, label="Round-trip won")
 
-        # CIP theory line: FX_change = −rate_diff (in same units)
-        rng = np.array([df["carry_diff_ann"].min(), df["carry_diff_ann"].max()])
-        ax.plot(rng, -rng, color="#FBBF24", lw=1.2, ls="--", alpha=0.8, label="CIP theory")
+        if not eq_mode:
+            rng = np.array([df["carry_diff_ann"].min(), df["carry_diff_ann"].max()])
+            ax.plot(rng, -rng, color="#FBBF24", lw=1.2, ls="--", alpha=0.8, label="CIP theory")
         ax.axhline(0, color="#4b5563", lw=0.6)
         ax.axvline(0, color="#4b5563", lw=0.6)
 
         ax.set_title(f"CHF/{ccy}", color=CURRENCY_COLORS.get(ccy, "#e6edf3"),
                      fontsize=12, fontweight="bold", pad=6)
-        ax.set_xlabel("Rate diff: foreign − CHF (ann. %)", color="#8b949e", fontsize=8)
+        xl = (
+            "Local equity gap: foreign − CHF (ann. %)"
+            if eq_mode else
+            "Rate diff: foreign − CHF (ann. %)"
+        )
+        ax.set_xlabel(xl, color="#8b949e", fontsize=8)
         ax.set_ylabel("FX change, ann. %\n(+ve = CHF weakened)", color="#8b949e", fontsize=8)
         ax.tick_params(colors="#8b949e", labelsize=8)
 
@@ -576,14 +773,18 @@ def plot_all(all_results: dict, raw_data: dict, chf_yield: pd.Series, title_suff
 
     fig1.tight_layout()
 
+    ts2_sub = (
+        f"Round-trip minus CHF equity benchmark — {title_suffix}\n"
+        "Green = foreign round-trip won  |  Red = stay in Switzerland won  |  Yahoo index tickers in titles"
+        if eq_mode else
+        f"Round-trip minus CHF stay (bars) — {title_suffix}\n"
+        "Green bars = round-trip won  |  Red bars = CHF stay won  |  Source labels show OECD/ECB series used"
+    )
+
     # ── Figure 2: Bars (diff) + dual yield lines ──────────────────────────────
     fig2, axes2 = plt.subplots(nrows, ncols, figsize=(14, nrows * 3.8), **fig_style,
                                 sharex=False)
-    fig2.suptitle(
-        f"Round-trip minus CHF Stay (bars, left axis) with raw yields (lines, right axis) — {title_suffix}\n"
-        "Green bars = round-trip won  |  Red bars = CHF stay won  |  Source labels show actual data used",
-        fontsize=12, color="#e6edf3", y=1.01, fontweight="bold"
-    )
+    fig2.suptitle(ts2_sub, fontsize=12, color="#e6edf3", y=1.01, fontweight="bold")
     axes2 = axes2.flatten()
 
     for i, ccy in enumerate(ccys):
@@ -600,7 +801,8 @@ def plot_all(all_results: dict, raw_data: dict, chf_yield: pd.Series, title_suff
         pos = df["diff_ann"].clip(lower=0)
         neg = df["diff_ann"].clip(upper=0)
         ax.bar(df.index, pos, color="#34D399", alpha=0.6, width=25, label="Round-trip wins")
-        ax.bar(df.index, neg, color="#F87171", alpha=0.6, width=25, label="CHF stay wins")
+        bar_stay = "CHF bench wins" if eq_mode else "CHF stay wins"
+        ax.bar(df.index, neg, color="#F87171", alpha=0.6, width=25, label=bar_stay)
         ax.plot(df.index, df["diff_ann"].rolling(12).mean(),
                 color=color, lw=1.5, label="12M mean diff")
         ax.axhline(0, color="#4b5563", lw=0.8)
@@ -609,14 +811,21 @@ def plot_all(all_results: dict, raw_data: dict, chf_yield: pd.Series, title_suff
         ax.yaxis.set_major_formatter(mticker.FormatStrFormatter("%.0f%%"))
 
         # ── Title with source label ───────────────────────────────────────────
-        rate_name = cdata.get("rate", pd.Series(name="?")).name or "?"
-        chf_name  = chf_yield.name or "?"
-        def short(n):
-            if n.startswith("OECD_"):
-                parts = n.split("_", 2)
-                return f"OECD {parts[1]}/{parts[2]}" if len(parts) == 3 else n
-            return f"FRED/{n}"
-        src_label = f"{ccy}: {short(rate_name)}  |  CHF: {short(chf_name)}"
+        if eq_mode:
+            fk = cdata.get("ticker", "?")
+            ck = EQUITY_INDEX_TICKERS.get("CHF", "^SSMI")
+            src_label = f"{ccy}: Yahoo {fk}  |  CHF bench: Yahoo {ck}"
+        else:
+            rate_name = cdata.get("rate", pd.Series(name="?")).name or "?"
+            chf_name = chf_yield.name or "?"
+
+            def short(n):
+                if n.startswith("OECD_"):
+                    parts = n.split("_", 2)
+                    return f"OECD {parts[1]}/{parts[2]}" if len(parts) == 3 else n
+                return f"FRED/{n}"
+
+            src_label = f"{ccy}: {short(rate_name)}  |  CHF: {short(chf_name)}"
 
         ax.set_title(f"CHF/{ccy}", color=color, fontsize=12, fontweight="bold", pad=14)
         ax.text(0.5, 1.01, src_label, transform=ax.transAxes,
@@ -669,11 +878,14 @@ def plot_all(all_results: dict, raw_data: dict, chf_yield: pd.Series, title_suff
     ax3.set_xticks(positions)
     ax3.set_xticklabels([f"CHF/{c}" for c in ccys], color="#e6edf3", fontsize=10)
     ax3.set_ylabel("Round-trip − CHF stay (ann. %)", color="#8b949e")
-    ax3.set_title(
+    dist_title = (
+        "Distribution of per-period equity round-trip edge vs CHF benchmark\n"
+        "Median line + mean dot. (Not a pure CIP arbitrage — equity risk dominates.)"
+        if eq_mode else
         "Distribution of per-period CIP deviation by currency\n"
-        "Median line + mean dot shown. Spread = unexploited arbitrage in practice.",
-        color="#e6edf3", fontsize=12
+        "Median line + mean dot shown. Spread = unexploited arbitrage in practice."
     )
+    ax3.set_title(dist_title, color="#e6edf3", fontsize=12)
     ax3.tick_params(axis="y", colors="#8b949e")
     ax3.yaxis.set_major_formatter(mticker.FormatStrFormatter("%.0f%%"))
 
@@ -685,7 +897,7 @@ def plot_all(all_results: dict, raw_data: dict, chf_yield: pd.Series, title_suff
 
 # ── Summary table ─────────────────────────────────────────────────────────────
 
-def print_summary(all_results: dict):
+def print_summary(all_results: dict, investment_mode: str = "bonds"):
     rows = []
     for ccy, df in all_results.items():
         d = df["diff_ann"].dropna()
@@ -699,7 +911,12 @@ def print_summary(all_results: dict):
             "Max (%)":        round(d.max(), 1),
         })
     summary = pd.DataFrame(rows).set_index("Currency")
-    print("\n── CIP Deviation Summary (annualised %) ──────────────────────────")
+    head = (
+        "Equity round-trip vs CHF benchmark (annualised %)"
+        if investment_mode == "equities" else
+        "CIP deviation summary (annualised %)"
+    )
+    print(f"\n── {head} ──────────────────────────")
     print(summary.to_string())
     print()
 
@@ -755,86 +972,162 @@ def plot_holding_period_sweep(rows: list[tuple[str, dict]], ccy: str):
 # ── Entry point ───────────────────────────────────────────────────────────────
 
 if __name__ == "__main__":
-    mat_label = select_maturity_label(BOND_DURATION)
+    ap = argparse.ArgumentParser(
+        description="CIP-style analysis: OECD bond yields or broad equity indices + ECB FX."
+    )
+    g = ap.add_mutually_exclusive_group()
+    g.add_argument(
+        "--equities",
+        action="store_true",
+        help="Invest in each country's broad equity index (Yahoo Finance) instead of government bonds.",
+    )
+    g.add_argument(
+        "--bonds",
+        action="store_true",
+        help="Use OECD bond yields (default when INVESTMENT_MODE is bonds and no flag is passed).",
+    )
+    args = ap.parse_args()
+
+    if args.equities:
+        mode = "equities"
+    elif args.bonds:
+        mode = "bonds"
+    else:
+        mode = INVESTMENT_MODE
 
     print(f"\nSettings:")
-    print(f"  Bond duration:   {BOND_DURATION}  →  maturity series: {mat_label}")
-    print(f"  Duration formula: exact par-bond (computed per period from entry yield)")
+    print(f"  Investment mode: {mode}")
     print(f"  Holding period:  {HOLDING_PERIOD}\n")
 
-    # 1. Fetch
-    chf_yield, raw_data = load_all_data(mat_label)
-
-    # 2. Compute per-period returns for each currency
     all_results = {}
-    for ccy, ccy_data in raw_data.items():
-        print(f"Computing returns for CHF/{ccy}...")
-        try:
-            df = compute_per_period_returns(
-                chf_yield, ccy_data,
-                holding_period=HOLDING_PERIOD,
-                bond_duration=BOND_DURATION,
-                ccy=ccy,
-            )
-            if len(df) > 12:
-                all_results[ccy] = df
-        except Exception as e:
-            print(f"  Skipped {ccy}: {e}")
+    chf_benchmark = None
+    raw_data = {}
 
-    # 3. Summary table
-    print_summary(all_results)
+    if mode == "equities":
+        print(f"  Equity indices (Yahoo): CHF {EQUITY_INDEX_TICKERS['CHF']}, etc.\n")
+        fx_only = load_fx_only()
+        print("Fetching Swiss benchmark index...")
+        chf_eq = fetch_equity_monthly_yahoo(EQUITY_INDEX_TICKERS["CHF"])
+        chf_eq.name = f"Yahoo_{EQUITY_INDEX_TICKERS['CHF']}"
+        chf_benchmark = chf_eq
 
-    # 4. Main cross-currency plots
-    title_suffix = (
-        f"Bond duration: {BOND_DURATION}  |  "
-        f"Holding: {HOLDING_PERIOD}  |  "
-        f"Duration: exact par-bond formula"
-    )
-    plot_all(all_results, raw_data=raw_data, chf_yield=chf_yield, title_suffix=title_suffix)
-
-    # 5. Sweep holding periods for both 3M and 10Y bonds (USD as representative currency)
-    SWEEP_DURATIONS = [
-        (Duration(months=3),   "3M"),
-        (Duration(months=120), "10Y"),
-    ]
-    SWEEP_HOLDS = [1, 3, 6, 12]
-
-    sweep_rows = []
-    for bond_dur, dur_label in SWEEP_DURATIONS:
-        mat = select_maturity_label(bond_dur)
-        print(f"\nRunning holding-period sweep: {dur_label} bond (1M, 3M, 6M, 12M holds)...")
-
-        # Load yield data for this maturity if different from the main run
-        if mat != mat_label:
-            try:
-                _, sweep_raw = load_all_data(mat)
-            except Exception as e:
-                print(f"  Could not load {mat} data: {e}")
+        for ccy in list(fx_only.keys()):
+            tick = EQUITY_INDEX_TICKERS.get(ccy)
+            if not tick:
                 continue
-        else:
-            sweep_raw = raw_data
+            print(f"Fetching equity index for {ccy} ({tick})...")
+            try:
+                eq = fetch_equity_monthly_yahoo(tick)
+                eq.name = f"Yahoo_{tick}"
+                raw_data[ccy] = {
+                    "fx": fx_only[ccy]["fx"],
+                    "equity": eq,
+                    "ticker": tick,
+                }
+            except Exception as e:
+                print(f"  Skipped {ccy}: {e}")
 
-        if "USD" not in sweep_raw:
-            print(f"  USD not available for {mat}, skipping.")
-            continue
+        for ccy, ccy_data in raw_data.items():
+            print(f"Computing equity returns for CHF/{ccy}...")
+            try:
+                df = compute_per_period_equity_returns(
+                    chf_eq,
+                    ccy_data,
+                    holding_period=HOLDING_PERIOD,
+                    ccy=ccy,
+                )
+                if len(df) > 12:
+                    all_results[ccy] = df
+            except Exception as e:
+                print(f"  Skipped {ccy}: {e}")
 
-        sweep = {}
-        for h in SWEEP_HOLDS:
+        title_suffix = (
+            f"Equities (Yahoo)  |  Holding: {HOLDING_PERIOD}  |  ECB FX"
+        )
+
+    else:
+        mat_label = select_maturity_label(BOND_DURATION)
+        print(f"  Bond duration:   {BOND_DURATION}  →  maturity series: {mat_label}")
+        print(f"  Duration formula: exact par-bond (computed per period from entry yield)\n")
+
+        chf_yield, raw_data = load_all_data(mat_label)
+        chf_benchmark = chf_yield
+
+        for ccy, ccy_data in raw_data.items():
+            print(f"Computing returns for CHF/{ccy}...")
             try:
                 df = compute_per_period_returns(
-                    chf_yield, sweep_raw["USD"],
-                    holding_period=Duration(months=h),
-                    bond_duration=bond_dur,
+                    chf_yield,
+                    ccy_data,
+                    holding_period=HOLDING_PERIOD,
+                    bond_duration=BOND_DURATION,
+                    ccy=ccy,
                 )
-                sweep[f"{h}M hold"] = df
+                if len(df) > 12:
+                    all_results[ccy] = df
             except Exception as e:
-                print(f"  {h}M failed: {e}")
+                print(f"  Skipped {ccy}: {e}")
 
-        if sweep:
-            sweep_rows.append((f"{dur_label} bond", sweep))
+        title_suffix = (
+            f"Bond duration: {BOND_DURATION}  |  "
+            f"Holding: {HOLDING_PERIOD}  |  "
+            f"Duration: exact par-bond formula"
+        )
 
-    if sweep_rows:
-        plot_holding_period_sweep(sweep_rows, ccy="USD")
+    print_summary(all_results, investment_mode=mode)
+    plot_all(
+        all_results,
+        raw_data=raw_data,
+        chf_yield=chf_benchmark,
+        title_suffix=title_suffix,
+        investment_mode=mode,
+    )
+
+    if mode == "bonds":
+        mat_label = select_maturity_label(BOND_DURATION)
+        SWEEP_DURATIONS = [
+            (Duration(months=3),   "3M"),
+            (Duration(months=120), "10Y"),
+        ]
+        SWEEP_HOLDS = [1, 3, 6, 12]
+
+        sweep_rows = []
+        for bond_dur, dur_label in SWEEP_DURATIONS:
+            mat = select_maturity_label(bond_dur)
+            print(f"\nRunning holding-period sweep: {dur_label} bond (1M, 3M, 6M, 12M holds)...")
+
+            if mat != mat_label:
+                try:
+                    chf_sweep, sweep_raw = load_all_data(mat)
+                except Exception as e:
+                    print(f"  Could not load {mat} data: {e}")
+                    continue
+            else:
+                chf_sweep = chf_benchmark
+                sweep_raw = raw_data
+
+            if "USD" not in sweep_raw:
+                print(f"  USD not available for {mat}, skipping.")
+                continue
+
+            sweep = {}
+            for h in SWEEP_HOLDS:
+                try:
+                    df = compute_per_period_returns(
+                        chf_sweep,
+                        sweep_raw["USD"],
+                        holding_period=Duration(months=h),
+                        bond_duration=bond_dur,
+                    )
+                    sweep[f"{h}M hold"] = df
+                except Exception as e:
+                    print(f"  {h}M failed: {e}")
+
+            if sweep:
+                sweep_rows.append((f"{dur_label} bond", sweep))
+
+        if sweep_rows:
+            plot_holding_period_sweep(sweep_rows, ccy="USD")
 
     try:
         input("\nPress Enter to exit...")
